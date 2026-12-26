@@ -1,0 +1,12 @@
+rasterio
+numpy
+pandas
+geopandas
+pyproj
+xgboost
+shap
+scikit-learn
+requests
+fastapi
+uvicorn
+httpx
