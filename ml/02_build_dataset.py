@@ -1,17 +1,29 @@
-"""Day 2: collect landslide points and clean them into one CSV.
+"""Collect and clean landslide points, then build the training table.
 
 Sources: NASA COOLR (downloaded) plus any CSV you put in data/raw/landslides/
-(for example NBRO points). Day 3 will extend this script into the training table.
-Output: data/processed/landslides.csv  (lat, lon, date, accuracy, source)
+(for example NBRO points). Run 01_prepare_rasters.py first.
+Outputs in data/processed:
+  landslides.csv  cleaned points (lat, lon, date, accuracy, source)
+  training.csv    features, label (1 = landslide) and spatial block for each sample
 """
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import rasterio
 import requests
+from pyproj import Transformer
+
+from features import FEATURES, MIN_SLOPE, WATER, make_row
 
 ROOT = Path(__file__).resolve().parents[1]
 MANUAL = ROOT / "data" / "raw" / "landslides"
-OUT = ROOT / "data" / "processed" / "landslides.csv"
+PROCESSED = ROOT / "data" / "processed"
+OUT = PROCESSED / "landslides.csv"
+LAYERS = ["elevation", "slope", "aspect", "landcover"]
+SAFE_PER_LANDSLIDE = 3
+MIN_DISTANCE = 500      # metres between a safe sample and any known landslide
+BLOCK = 10_000          # spatial cross-validation block size in metres
 
 BBOX = (80.1, 6.3, 81.3, 7.7)          # same area as 01_prepare_rasters.py
 GOOD_ACCURACY = {"exact", "1km"}       # NASA labels precise enough to keep
@@ -71,6 +83,57 @@ def clean(df):
     return df.reset_index(drop=True)
 
 
+def read_layers():
+    arrays, transform = {}, None
+    for name in LAYERS:
+        with rasterio.open(PROCESSED / f"{name}.tif") as src:
+            arrays[name] = src.read(1)
+            transform, crs = src.transform, src.crs
+    return arrays, transform, crs
+
+
+def build_training(points, seed=42):
+    """One row per usable landslide, plus safe samples from sloping land away from them."""
+    layers, transform, crs = read_layers()
+    slope, landcover = layers["slope"], layers["landcover"]
+    usable = ((slope > MIN_SLOPE) & (layers["elevation"] != -9999)
+              & (landcover != 0) & (landcover != WATER))
+    height, width = slope.shape
+
+    to_grid = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
+    x, y = to_grid.transform(points.lon.to_numpy(), points.lat.to_numpy())
+    cols, rows = ~transform * (np.asarray(x), np.asarray(y))
+    rows, cols = np.floor(rows).astype(int), np.floor(cols).astype(int)
+    inside = (rows >= 0) & (rows < height) & (cols >= 0) & (cols < width)
+    known = np.column_stack([x, y])[inside]
+    positive = [(r, c) for r, c in zip(rows[inside], cols[inside]) if usable[r, c]]
+    if not positive:
+        raise SystemExit("No landslide point falls on usable sloping ground")
+
+    rng = np.random.default_rng(seed)
+    flat_index = np.flatnonzero(usable)
+    wanted = SAFE_PER_LANDSLIDE * len(positive)
+    safe, seen = [], set(positive)
+    for index in rng.permutation(flat_index):
+        r, c = divmod(int(index), width)
+        px, py = transform * (c + 0.5, r + 0.5)
+        if (r, c) in seen or np.hypot(known[:, 0] - px, known[:, 1] - py).min() < MIN_DISTANCE:
+            continue
+        safe.append((r, c))
+        if len(safe) == wanted:
+            break
+
+    records = []
+    for label, cells in ((1, positive), (0, safe)):
+        for r, c in cells:
+            px, py = transform * (c + 0.5, r + 0.5)
+            row = make_row(*(layers[name][r, c] for name in LAYERS))
+            records.append(row + [label, f"{int(px // BLOCK)}_{int(py // BLOCK)}"])
+    print(f"training table: {len(positive)} landslides, {len(safe)} safe samples "
+          f"({len(points) - len(positive)} points not on usable slopes)")
+    return pd.DataFrame(records, columns=FEATURES + ["label", "block"])
+
+
 def main():
     frames = []
     try:
@@ -88,6 +151,7 @@ def main():
     points.to_csv(OUT, index=False)
     print(f"read {len(raw)} points, kept {len(points)}")
     print(points.source.value_counts().to_string())
+    build_training(points).to_csv(PROCESSED / "training.csv", index=False)
 
 
 if __name__ == "__main__":

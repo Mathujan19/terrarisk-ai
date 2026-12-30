@@ -7,3 +7,8 @@ ENV/
 # Python cache files
 __pycache__/
 *.py[cod]
+
+# Project data and local files
+data/
+node_modules/
+.env
